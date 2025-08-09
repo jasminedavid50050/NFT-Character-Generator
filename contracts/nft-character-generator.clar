@@ -15,6 +15,9 @@
 (define-constant ERR-CHARACTER-ALREADY-STAKED (err u109))
 (define-constant ERR-CHARACTER-NOT-STAKED (err u110))
 (define-constant ERR-STAKING-REWARD-POOL-EMPTY (err u111))
+(define-constant ERR-SAME-CHARACTER-FUSION (err u112))
+(define-constant ERR-CHARACTER-ON-COOLDOWN (err u113))
+(define-constant ERR-FUSION-DISABLED (err u114))
 
 (define-data-var last-token-id uint u0)
 (define-data-var mint-price uint u1000000)
@@ -23,6 +26,9 @@
 (define-data-var base-uri (string-ascii 256) "https://api.character-nft.com/metadata/")
 (define-data-var staking-reward-pool uint u100000000)
 (define-data-var daily-reward-rate uint u1000)
+(define-data-var fusion-price uint u2000000)
+(define-data-var fusion-cooldown uint u86400)
+(define-data-var fusion-enabled bool true)
 
 (define-map character-data
   uint
@@ -56,6 +62,11 @@
     stake-time: uint,
     last-claim: uint
   }
+)
+
+(define-map fusion-cooldowns
+  uint
+  uint
 )
 
 (define-read-only (get-owner (token-id uint))
@@ -92,6 +103,22 @@
 
 (define-read-only (get-user-mint-count (user principal))
   (default-to u0 (map-get? user-mint-count user))
+)
+
+(define-read-only (get-fusion-price)
+  (ok (var-get fusion-price))
+)
+
+(define-read-only (get-fusion-cooldown)
+  (ok (var-get fusion-cooldown))
+)
+
+(define-read-only (is-fusion-enabled)
+  (ok (var-get fusion-enabled))
+)
+
+(define-read-only (get-character-cooldown (token-id uint))
+  (ok (map-get? fusion-cooldowns token-id))
 )
 
 (define-read-only (get-character-staking (token-id uint))
@@ -139,6 +166,24 @@
         )
       )
     )
+  )
+)
+
+(define-private (inherit-stat (parent1-stat uint) (parent2-stat uint) (seed uint))
+  (let 
+    (
+      (average (/ (+ parent1-stat parent2-stat) u2))
+      (variance (mod seed u21))
+      (adjustment (- variance u10))
+    )
+    (+ average adjustment)
+  )
+)
+
+(define-private (inherit-class (parent1-class (string-ascii 20)) (parent2-class (string-ascii 20)) (seed uint))
+  (if (is-eq (mod seed u2) u0)
+    parent1-class
+    parent2-class
   )
 )
 
@@ -406,6 +451,93 @@
   (begin
     (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
     (var-set daily-reward-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-public (fuse-characters (parent1-id uint) (parent2-id uint) (offspring-name (string-ascii 50)))
+  (let 
+    (
+      (parent1-owner (unwrap! (nft-get-owner? character-nft parent1-id) ERR-NFT-NOT-FOUND))
+      (parent2-owner (unwrap! (nft-get-owner? character-nft parent2-id) ERR-NFT-NOT-FOUND))
+      (parent1-data (unwrap! (map-get? character-data parent1-id) ERR-NFT-NOT-FOUND))
+      (parent2-data (unwrap! (map-get? character-data parent2-id) ERR-NFT-NOT-FOUND))
+      (fusion-cost (var-get fusion-price))
+      (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+      (cooldown-period (var-get fusion-cooldown))
+      (parent1-cooldown (default-to u0 (map-get? fusion-cooldowns parent1-id)))
+      (parent2-cooldown (default-to u0 (map-get? fusion-cooldowns parent2-id)))
+      (new-token-id (+ (var-get last-token-id) u1))
+      (fusion-seed (+ (+ parent1-id parent2-id) current-time))
+    )
+    (asserts! (var-get fusion-enabled) ERR-FUSION-DISABLED)
+    (asserts! (is-eq tx-sender parent1-owner) ERR-NOT-TOKEN-OWNER)
+    (asserts! (is-eq tx-sender parent2-owner) ERR-NOT-TOKEN-OWNER)
+    (asserts! (not (is-eq parent1-id parent2-id)) ERR-SAME-CHARACTER-FUSION)
+    (asserts! (is-none (map-get? character-staking parent1-id)) ERR-CHARACTER-ALREADY-STAKED)
+    (asserts! (is-none (map-get? character-staking parent2-id)) ERR-CHARACTER-ALREADY-STAKED)
+    (asserts! (>= current-time parent1-cooldown) ERR-CHARACTER-ON-COOLDOWN)
+    (asserts! (>= current-time parent2-cooldown) ERR-CHARACTER-ON-COOLDOWN)
+    
+    (try! (stx-transfer? fusion-cost tx-sender CONTRACT-OWNER))
+    (try! (nft-burn? character-nft parent1-id tx-sender))
+    (try! (nft-burn? character-nft parent2-id tx-sender))
+    (try! (nft-mint? character-nft new-token-id tx-sender))
+    
+    (let 
+      (
+        (inherited-strength (inherit-stat (get strength parent1-data) (get strength parent2-data) (+ fusion-seed u7)))
+        (inherited-agility (inherit-stat (get agility parent1-data) (get agility parent2-data) (+ fusion-seed u11)))
+        (inherited-intelligence (inherit-stat (get intelligence parent1-data) (get intelligence parent2-data) (+ fusion-seed u13)))
+        (inherited-luck (inherit-stat (get luck parent1-data) (get luck parent2-data) (+ fusion-seed u17)))
+        (inherited-class (inherit-class (get class parent1-data) (get class parent2-data) (+ fusion-seed u19)))
+        (inherited-level (/ (+ (get level parent1-data) (get level parent2-data)) u2))
+      )
+      (map-set character-data new-token-id
+        {
+          name: offspring-name,
+          class: inherited-class,
+          strength: inherited-strength,
+          agility: inherited-agility,
+          intelligence: inherited-intelligence,
+          luck: inherited-luck,
+          level: inherited-level,
+          experience: u0,
+          creator: tx-sender
+        }
+      )
+      
+      (map-set fusion-cooldowns new-token-id (+ current-time cooldown-period))
+      (map-delete character-listings parent1-id)
+      (map-delete character-listings parent2-id)
+      (map-delete fusion-cooldowns parent1-id)
+      (map-delete fusion-cooldowns parent2-id)
+      (var-set last-token-id new-token-id)
+      (ok new-token-id)
+    )
+  )
+)
+
+(define-public (set-fusion-price (new-price uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (var-set fusion-price new-price)
+    (ok true)
+  )
+)
+
+(define-public (set-fusion-cooldown (new-cooldown uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (var-set fusion-cooldown new-cooldown)
+    (ok true)
+  )
+)
+
+(define-public (toggle-fusion)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (var-set fusion-enabled (not (var-get fusion-enabled)))
     (ok true)
   )
 )
