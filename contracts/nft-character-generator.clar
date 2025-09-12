@@ -18,6 +18,10 @@
 (define-constant ERR-SAME-CHARACTER-FUSION (err u112))
 (define-constant ERR-CHARACTER-ON-COOLDOWN (err u113))
 (define-constant ERR-FUSION-DISABLED (err u114))
+(define-constant ERR-CHARACTER-ON-QUEST (err u115))
+(define-constant ERR-INSUFFICIENT-ENERGY (err u116))
+(define-constant ERR-QUEST-NOT-FOUND (err u117))
+(define-constant ERR-QUEST-DISABLED (err u118))
 
 (define-data-var last-token-id uint u0)
 (define-data-var mint-price uint u1000000)
@@ -29,6 +33,10 @@
 (define-data-var fusion-price uint u2000000)
 (define-data-var fusion-cooldown uint u86400)
 (define-data-var fusion-enabled bool true)
+(define-data-var quest-reward-pool uint u50000000)
+(define-data-var quest-enabled bool true)
+(define-data-var quest-energy-cost uint u20)
+(define-data-var quest-cooldown uint u3600)
 
 (define-map character-data
   uint
@@ -41,7 +49,8 @@
     luck: uint,
     level: uint,
     experience: uint,
-    creator: principal
+    creator: principal,
+    energy: uint
   }
 )
 
@@ -67,6 +76,27 @@
 (define-map fusion-cooldowns
   uint
   uint
+)
+
+(define-map character-quests
+  uint
+  {
+    quest-type: (string-ascii 20),
+    start-time: uint,
+    end-time: uint
+  }
+)
+
+(define-map quest-templates
+  (string-ascii 20)
+  {
+    difficulty: uint,
+    duration: uint,
+    required-stat: uint,
+    stat-type: (string-ascii 20),
+    base-reward: uint,
+    exp-reward: uint
+  }
 )
 
 (define-read-only (get-owner (token-id uint))
@@ -119,6 +149,22 @@
 
 (define-read-only (get-character-cooldown (token-id uint))
   (ok (map-get? fusion-cooldowns token-id))
+)
+
+(define-read-only (get-quest-reward-pool)
+  (ok (var-get quest-reward-pool))
+)
+
+(define-read-only (is-quest-enabled)
+  (ok (var-get quest-enabled))
+)
+
+(define-read-only (get-character-quest (token-id uint))
+  (ok (map-get? character-quests token-id))
+)
+
+(define-read-only (get-quest-template (quest-type (string-ascii 20)))
+  (ok (map-get? quest-templates quest-type))
 )
 
 (define-read-only (get-character-staking (token-id uint))
@@ -187,6 +233,33 @@
   )
 )
 
+(define-private (get-character-stat (character {name: (string-ascii 50), class: (string-ascii 20), strength: uint, agility: uint, intelligence: uint, luck: uint, level: uint, experience: uint, creator: principal, energy: uint}) (stat-type (string-ascii 20)))
+  (if (is-eq stat-type "strength")
+    (get strength character)
+    (if (is-eq stat-type "agility")
+      (get agility character)
+      (if (is-eq stat-type "intelligence")
+        (get intelligence character)
+        (get luck character)
+      )
+    )
+  )
+)
+
+(define-private (calculate-quest-success (character-stat uint) (required-stat uint) (character-class (string-ascii 20)) (quest-type (string-ascii 20)))
+  (let
+    (
+      (class-bonus (if (or (and (is-eq character-class "Warrior") (is-eq quest-type "combat"))
+                           (and (is-eq character-class "Mage") (is-eq quest-type "magic"))
+                           (and (is-eq character-class "Archer") (is-eq quest-type "exploration"))
+                           (and (is-eq character-class "Rogue") (is-eq quest-type "stealth")))
+                     u20 u0))
+      (total-stat (+ character-stat class-bonus))
+    )
+    (>= total-stat required-stat)
+  )
+)
+
 (define-private (generate-character-stats (token-id uint))
   (let 
     (
@@ -237,7 +310,8 @@
           luck: (get luck stats),
           level: u1,
           experience: u0,
-          creator: tx-sender
+          creator: tx-sender,
+          energy: u100
         }
       )
     )
@@ -503,7 +577,8 @@
           luck: inherited-luck,
           level: inherited-level,
           experience: u0,
-          creator: tx-sender
+          creator: tx-sender,
+          energy: u100
         }
       )
       
@@ -538,6 +613,129 @@
   (begin
     (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
     (var-set fusion-enabled (not (var-get fusion-enabled)))
+    (ok true)
+  )
+)
+
+(define-public (start-quest (token-id uint) (quest-type (string-ascii 20)))
+  (let
+    (
+      (owner (unwrap! (nft-get-owner? character-nft token-id) ERR-NFT-NOT-FOUND))
+      (character (unwrap! (map-get? character-data token-id) ERR-NFT-NOT-FOUND))
+      (quest-template (unwrap! (map-get? quest-templates quest-type) ERR-QUEST-NOT-FOUND))
+      (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+      (energy-cost (var-get quest-energy-cost))
+      (character-energy (get energy character))
+      (required-stat (get required-stat quest-template))
+      (stat-type (get stat-type quest-template))
+      (character-stat (get-character-stat character stat-type))
+      (character-class (get class character))
+      (quest-duration (get duration quest-template))
+    )
+    (asserts! (var-get quest-enabled) ERR-QUEST-DISABLED)
+    (asserts! (is-eq tx-sender owner) ERR-NOT-TOKEN-OWNER)
+    (asserts! (is-none (map-get? character-quests token-id)) ERR-CHARACTER-ON-QUEST)
+    (asserts! (is-none (map-get? character-staking token-id)) ERR-CHARACTER-ALREADY-STAKED)
+    (asserts! (>= character-energy energy-cost) ERR-INSUFFICIENT-ENERGY)
+    
+    (map-set character-data token-id
+      (merge character
+        {
+          energy: (- character-energy energy-cost)
+        }
+      )
+    )
+    
+    (map-set character-quests token-id
+      {
+        quest-type: quest-type,
+        start-time: current-time,
+        end-time: (+ current-time quest-duration)
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (complete-quest (token-id uint))
+  (let
+    (
+      (owner (unwrap! (nft-get-owner? character-nft token-id) ERR-NFT-NOT-FOUND))
+      (character (unwrap! (map-get? character-data token-id) ERR-NFT-NOT-FOUND))
+      (quest-info (unwrap! (map-get? character-quests token-id) ERR-CHARACTER-ON-QUEST))
+      (quest-type (get quest-type quest-info))
+      (quest-template (unwrap! (map-get? quest-templates quest-type) ERR-QUEST-NOT-FOUND))
+      (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+      (end-time (get end-time quest-info))
+      (required-stat (get required-stat quest-template))
+      (stat-type (get stat-type quest-template))
+      (character-stat (get-character-stat character stat-type))
+      (character-class (get class character))
+      (base-reward (get base-reward quest-template))
+      (exp-reward (get exp-reward quest-template))
+      (quest-pool (var-get quest-reward-pool))
+    )
+    (asserts! (is-eq tx-sender owner) ERR-NOT-TOKEN-OWNER)
+    (asserts! (>= current-time end-time) ERR-CHARACTER-ON-QUEST)
+    
+    (let
+      (
+        (quest-success (calculate-quest-success character-stat required-stat character-class quest-type))
+        (reward-amount (if quest-success base-reward (/ base-reward u2)))
+        (exp-amount (if quest-success exp-reward (/ exp-reward u2)))
+        (current-exp (get experience character))
+        (current-energy (get energy character))
+      )
+      (asserts! (>= quest-pool reward-amount) ERR-STAKING-REWARD-POOL-EMPTY)
+      
+      (try! (as-contract (stx-transfer? reward-amount tx-sender owner)))
+      (var-set quest-reward-pool (- quest-pool reward-amount))
+      
+      (map-set character-data token-id
+        (merge character
+          {
+            experience: (+ current-exp exp-amount),
+            energy: (+ current-energy u10)
+          }
+        )
+      )
+      
+      (map-delete character-quests token-id)
+      (ok quest-success)
+    )
+  )
+)
+
+(define-public (create-quest-template (quest-type (string-ascii 20)) (difficulty uint) (duration uint) (required-stat uint) (stat-type (string-ascii 20)) (base-reward uint) (exp-reward uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (map-set quest-templates quest-type
+      {
+        difficulty: difficulty,
+        duration: duration,
+        required-stat: required-stat,
+        stat-type: stat-type,
+        base-reward: base-reward,
+        exp-reward: exp-reward
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (fund-quest-pool (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set quest-reward-pool (+ (var-get quest-reward-pool) amount))
+    (ok true)
+  )
+)
+
+(define-public (toggle-quest-system)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (var-set quest-enabled (not (var-get quest-enabled)))
     (ok true)
   )
 )
