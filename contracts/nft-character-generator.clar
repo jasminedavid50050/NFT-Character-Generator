@@ -1,6 +1,7 @@
 
 
 (define-non-fungible-token character-nft uint)
+(define-non-fungible-token equipment-nft uint)
 
 (define-constant CONTRACT-OWNER tx-sender)
 (define-constant ERR-OWNER-ONLY (err u100))
@@ -22,6 +23,10 @@
 (define-constant ERR-INSUFFICIENT-ENERGY (err u116))
 (define-constant ERR-QUEST-NOT-FOUND (err u117))
 (define-constant ERR-QUEST-DISABLED (err u118))
+(define-constant ERR-EQUIPMENT-NOT-FOUND (err u119))
+(define-constant ERR-SLOT-OCCUPIED (err u120))
+(define-constant ERR-WRONG-EQUIPMENT-TYPE (err u121))
+(define-constant ERR-ITEM-ALREADY-EQUIPPED (err u122))
 
 (define-data-var last-token-id uint u0)
 (define-data-var mint-price uint u1000000)
@@ -37,6 +42,8 @@
 (define-data-var quest-enabled bool true)
 (define-data-var quest-energy-cost uint u20)
 (define-data-var quest-cooldown uint u3600)
+(define-data-var last-equipment-id uint u0)
+(define-data-var equipment-mint-price uint u500000)
 
 (define-map character-data
   uint
@@ -97,6 +104,34 @@
     base-reward: uint,
     exp-reward: uint
   }
+)
+
+(define-map equipment-data
+  uint
+  {
+    name: (string-ascii 50),
+    equipment-type: (string-ascii 20),
+    rarity: (string-ascii 20),
+    strength-bonus: uint,
+    agility-bonus: uint,
+    intelligence-bonus: uint,
+    luck-bonus: uint,
+    creator: principal
+  }
+)
+
+(define-map character-equipment
+  uint
+  {
+    weapon: (optional uint),
+    armor: (optional uint),
+    accessory: (optional uint)
+  }
+)
+
+(define-map equipment-owner
+  uint
+  uint
 )
 
 (define-read-only (get-owner (token-id uint))
@@ -165,6 +200,22 @@
 
 (define-read-only (get-quest-template (quest-type (string-ascii 20)))
   (ok (map-get? quest-templates quest-type))
+)
+
+(define-read-only (get-equipment-data (equipment-id uint))
+  (ok (map-get? equipment-data equipment-id))
+)
+
+(define-read-only (get-character-equipment (token-id uint))
+  (ok (map-get? character-equipment token-id))
+)
+
+(define-read-only (get-equipment-owner-id (equipment-id uint))
+  (ok (map-get? equipment-owner equipment-id))
+)
+
+(define-read-only (get-last-equipment-id)
+  (ok (var-get last-equipment-id))
 )
 
 (define-read-only (get-character-staking (token-id uint))
@@ -736,6 +787,129 @@
   (begin
     (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
     (var-set quest-enabled (not (var-get quest-enabled)))
+    (ok true)
+  )
+)
+
+(define-public (mint-equipment (equipment-name (string-ascii 50)) (equipment-type (string-ascii 20)) (rarity (string-ascii 20)) (strength-bonus uint) (agility-bonus uint) (intelligence-bonus uint) (luck-bonus uint))
+  (let
+    (
+      (equipment-id (+ (var-get last-equipment-id) u1))
+      (mint-cost (var-get equipment-mint-price))
+    )
+    (try! (stx-transfer? mint-cost tx-sender CONTRACT-OWNER))
+    (try! (nft-mint? equipment-nft equipment-id tx-sender))
+    
+    (map-set equipment-data equipment-id
+      {
+        name: equipment-name,
+        equipment-type: equipment-type,
+        rarity: rarity,
+        strength-bonus: strength-bonus,
+        agility-bonus: agility-bonus,
+        intelligence-bonus: intelligence-bonus,
+        luck-bonus: luck-bonus,
+        creator: tx-sender
+      }
+    )
+    
+    (var-set last-equipment-id equipment-id)
+    (ok equipment-id)
+  )
+)
+
+(define-public (equip-item (token-id uint) (equipment-id uint))
+  (let
+    (
+      (character-owner (unwrap! (nft-get-owner? character-nft token-id) ERR-NFT-NOT-FOUND))
+      (item-owner (unwrap! (nft-get-owner? equipment-nft equipment-id) ERR-EQUIPMENT-NOT-FOUND))
+      (equipment (unwrap! (map-get? equipment-data equipment-id) ERR-EQUIPMENT-NOT-FOUND))
+      (equipment-type (get equipment-type equipment))
+      (current-equipment (default-to {weapon: none, armor: none, accessory: none} (map-get? character-equipment token-id)))
+    )
+    (asserts! (is-eq tx-sender character-owner) ERR-NOT-TOKEN-OWNER)
+    (asserts! (is-eq tx-sender item-owner) ERR-NOT-TOKEN-OWNER)
+    (asserts! (is-none (map-get? equipment-owner equipment-id)) ERR-ITEM-ALREADY-EQUIPPED)
+    
+    (asserts! (or (is-eq equipment-type "weapon") (or (is-eq equipment-type "armor") (is-eq equipment-type "accessory"))) ERR-WRONG-EQUIPMENT-TYPE)
+    
+    (if (is-eq equipment-type "weapon")
+      (asserts! (is-none (get weapon current-equipment)) ERR-SLOT-OCCUPIED)
+      (if (is-eq equipment-type "armor")
+        (asserts! (is-none (get armor current-equipment)) ERR-SLOT-OCCUPIED)
+        (asserts! (is-none (get accessory current-equipment)) ERR-SLOT-OCCUPIED)
+      )
+    )
+    
+    (map-set character-equipment token-id
+      (if (is-eq equipment-type "weapon")
+        (merge current-equipment {weapon: (some equipment-id)})
+        (if (is-eq equipment-type "armor")
+          (merge current-equipment {armor: (some equipment-id)})
+          (merge current-equipment {accessory: (some equipment-id)})
+        )
+      )
+    )
+    
+    (map-set equipment-owner equipment-id token-id)
+    (ok true)
+  )
+)
+
+(define-public (unequip-item (token-id uint) (equipment-type (string-ascii 20)))
+  (let
+    (
+      (character-owner (unwrap! (nft-get-owner? character-nft token-id) ERR-NFT-NOT-FOUND))
+      (current-equipment (unwrap! (map-get? character-equipment token-id) ERR-EQUIPMENT-NOT-FOUND))
+    )
+    (asserts! (is-eq tx-sender character-owner) ERR-NOT-TOKEN-OWNER)
+    
+    (if (is-eq equipment-type "weapon")
+      (let ((weapon-id (unwrap! (get weapon current-equipment) ERR-EQUIPMENT-NOT-FOUND)))
+        (map-delete equipment-owner weapon-id)
+        (map-set character-equipment token-id
+          (merge current-equipment {weapon: none})
+        )
+        (ok weapon-id)
+      )
+      (if (is-eq equipment-type "armor")
+        (let ((armor-id (unwrap! (get armor current-equipment) ERR-EQUIPMENT-NOT-FOUND)))
+          (map-delete equipment-owner armor-id)
+          (map-set character-equipment token-id
+            (merge current-equipment {armor: none})
+          )
+          (ok armor-id)
+        )
+        (if (is-eq equipment-type "accessory")
+          (let ((accessory-id (unwrap! (get accessory current-equipment) ERR-EQUIPMENT-NOT-FOUND)))
+            (map-delete equipment-owner accessory-id)
+            (map-set character-equipment token-id
+              (merge current-equipment {accessory: none})
+            )
+            (ok accessory-id)
+          )
+          ERR-WRONG-EQUIPMENT-TYPE
+        )
+      )
+    )
+  )
+)
+
+(define-public (transfer-equipment (equipment-id uint) (sender principal) (recipient principal))
+  (let
+    (
+      (equipped-to (map-get? equipment-owner equipment-id))
+    )
+    (asserts! (is-eq tx-sender sender) ERR-NOT-TOKEN-OWNER)
+    (asserts! (is-none equipped-to) ERR-ITEM-ALREADY-EQUIPPED)
+    (nft-transfer? equipment-nft equipment-id sender recipient)
+  )
+)
+
+(define-public (set-equipment-mint-price (new-price uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (var-set equipment-mint-price new-price)
     (ok true)
   )
 )
