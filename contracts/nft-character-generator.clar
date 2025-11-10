@@ -27,11 +27,13 @@
 (define-constant ERR-SLOT-OCCUPIED (err u120))
 (define-constant ERR-WRONG-EQUIPMENT-TYPE (err u121))
 (define-constant ERR-ITEM-ALREADY-EQUIPPED (err u122))
+(define-constant ERR-NOT-ALLOWED (err u123))
 
 (define-data-var last-token-id uint u0)
 (define-data-var mint-price uint u1000000)
 (define-data-var commission uint u250)
 (define-data-var max-supply uint u10000)
+(define-data-var allowlist-enabled bool false)
 (define-data-var base-uri (string-ascii 256) "https://api.character-nft.com/metadata/")
 (define-data-var staking-reward-pool uint u100000000)
 (define-data-var daily-reward-rate uint u1000)
@@ -70,6 +72,11 @@
 )
 
 (define-map user-mint-count principal uint)
+
+(define-map allowed-minters
+  principal
+  bool
+)
 
 (define-map character-staking
   uint
@@ -343,6 +350,7 @@
     )
     (asserts! (< current-supply max-supply-limit) ERR-MINT-LIMIT-EXCEEDED)
     (asserts! (< current-mint-count u5) ERR-MINT-LIMIT-EXCEEDED)
+    (asserts! (or (not (var-get allowlist-enabled)) (is-some (map-get? allowed-minters tx-sender))) ERR-NOT-ALLOWED)
     
     (try! (stx-transfer? mint-cost tx-sender CONTRACT-OWNER))
     (try! (nft-mint? character-nft token-id tx-sender))
@@ -489,6 +497,30 @@
     (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
     (asserts! (<= new-commission u1000) ERR-WRONG-COMMISSION)
     (var-set commission new-commission)
+    (ok true)
+  )
+)
+
+(define-public (set-allowlist-enabled (enabled bool))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (var-set allowlist-enabled enabled)
+    (ok true)
+  )
+)
+
+(define-public (allow-minter (user principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (map-set allowed-minters user true)
+    (ok true)
+  )
+)
+
+(define-public (remove-minter (user principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (map-delete allowed-minters user)
     (ok true)
   )
 )
