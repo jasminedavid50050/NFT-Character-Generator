@@ -141,6 +141,16 @@
   uint
 )
 
+(define-data-var default-royalty-recipient principal CONTRACT-OWNER)
+(define-data-var default-royalty-bps uint u250)
+(define-map token-royalty
+  uint
+  {
+    recipient: principal,
+    bps: uint
+  }
+)
+
 (define-read-only (get-owner (token-id uint))
   (ok (nft-get-owner? character-nft token-id))
 )
@@ -231,6 +241,26 @@
 
 (define-read-only (get-staking-reward-pool)
   (ok (var-get staking-reward-pool))
+)
+
+(define-read-only (get-default-royalty)
+  (ok { recipient: (var-get default-royalty-recipient), bps: (var-get default-royalty-bps) })
+)
+
+(define-read-only (get-token-royalty (token-id uint))
+  (ok (map-get? token-royalty token-id))
+)
+
+(define-read-only (get-royalty-info (token-id uint) (sale-price uint))
+  (let
+    (
+      (override (map-get? token-royalty token-id))
+      (recipient (if (is-some override) (get recipient (unwrap-panic override)) (var-get default-royalty-recipient)))
+      (bps (if (is-some override) (get bps (unwrap-panic override)) (var-get default-royalty-bps)))
+      (amount (/ (* sale-price bps) u10000))
+    )
+    (ok { recipient: recipient, amount: amount, bps: bps })
+  )
 )
 
 (define-read-only (calculate-staking-reward (token-id uint))
@@ -950,6 +980,39 @@
   (begin
     (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
     (try! (stx-transfer? (stx-get-balance (as-contract tx-sender)) (as-contract tx-sender) CONTRACT-OWNER))
+    (ok true)
+  )
+)
+
+(define-public (set-default-royalty (recipient principal) (bps uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (asserts! (<= bps u1000) ERR-WRONG-COMMISSION)
+    (var-set default-royalty-recipient recipient)
+    (var-set default-royalty-bps bps)
+    (ok true)
+  )
+)
+
+(define-public (set-token-royalty (token-id uint) (recipient principal) (bps uint))
+  (let
+    (
+      (owner (unwrap! (nft-get-owner? character-nft token-id) ERR-NFT-NOT-FOUND))
+    )
+    (asserts! (is-eq tx-sender owner) ERR-NOT-TOKEN-OWNER)
+    (asserts! (<= bps u1000) ERR-WRONG-COMMISSION)
+    (map-set token-royalty token-id { recipient: recipient, bps: bps })
+    (ok true)
+  )
+)
+
+(define-public (clear-token-royalty (token-id uint))
+  (let
+    (
+      (owner (unwrap! (nft-get-owner? character-nft token-id) ERR-NFT-NOT-FOUND))
+    )
+    (asserts! (is-eq tx-sender owner) ERR-NOT-TOKEN-OWNER)
+    (map-delete token-royalty token-id)
     (ok true)
   )
 )
